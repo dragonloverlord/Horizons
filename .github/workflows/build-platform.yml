@@ -1,0 +1,404 @@
+# The release packages (README "Downloads"): the launcher, which prepares the game folder from the player's extracted
+# ExeFS and RomFS, the player, which plays it, the libraries they need, and the preparation's tools (tools/zig, from
+# ziglang.org checked against its SHA-256, and tools/shaders, the shader tool built here with .NET NativeAOT) with
+# acnh_prepare; nothing of the game. One per system, each built on the oldest one it should run on (about 100 MB
+# each, far under GitHub's 2 GB per release file), and the Android app (the APK, without the game). Run from the
+# Actions tab (Build > Run workflow); each package is an artifact of the run. A pull request is built when asked, for
+# the platforms asked (/build: build-command.yml), and pr-artifacts.yml comments the packages on it. A compiler cache
+# (ccache, with the linker's of ThinLTO beside it) and vcpkg's binary cache keep what the last run compiled; the daily
+# run on the default branch saves the caches every pull request's build restores.
+name: Build Platform
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "The OS you want to build for"
+        type: choice
+        required: true
+        default: "windows" # Change this to whichever OS you build most often
+        options:
+          - windows
+          - linux
+          - android
+          - macos
+          - ios
+          - all
+      version:
+        description: "Version in the package names (empty: the commit's short hash)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-platform-${{ github.run_id }}
+  cancel-in-progress: true
+
+env:
+  SDL3: "3.4.16"
+  VK_HEADERS: "1.4.357"
+  DOTNET: "10.0.x"
+  CCACHE: "4.13.6"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      platforms: ${{ steps.p.outputs.platforms }}
+    steps:
+      - id: v
+        env:
+          INPUT: ${{ inputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          v=${INPUT:-${SHA::7}}
+          [[ $v =~ ^[A-Za-z0-9._-]+$ ]] || { echo "version: letters, digits and . _ - only"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - id: p
+        env:
+          INPUT_PLATFORM: ${{ inputs.platform }}
+        run: |
+          if [ "$INPUT_PLATFORM" = "all" ]; then
+            echo "platforms=windows, linux, android, macos, ios" >> "$GITHUB_OUTPUT"
+          else
+            echo "platforms=$INPUT_PLATFORM" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    name: Windows x64
+    needs: version
+    if: contains(needs.version.outputs.platforms, 'windows')
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NX_RELEASE_VERSION: ${{ needs.version.outputs.version }}  # the version the programs show (#76)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the launcher's version (git describe)
+      - uses: ilammy/msvc-dev-cmd@v1  # vcvars64: clang-cl links against the Windows SDK and the C runtime
+        with:
+          arch: x64
+      - name: SDL3, Vulkan headers
+        run: |
+          T=$(cygpath -u "$RUNNER_TEMP")
+          curl -fsSL -o "$T/sdl.zip" "https://github.com/libsdl-org/SDL/releases/download/release-$SDL3/SDL3-devel-$SDL3-VC.zip"
+          7z x -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/sdl.zip"
+          curl -fsSL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$VK_HEADERS.tar.gz" | tar -xz -C "$T"
+      - id: image
+        run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6  # vcpkg's binary cache: its builds of the libraries
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ steps.image.outputs.version }}-${{ github.run_id }}  # saved each run (a few MB): new ports too
+          restore-keys: vcpkg-${{ steps.image.outputs.version }}-
+      - name: libvpx, libvorbis (vcpkg)
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-cache,readwrite
+        run: |
+          mkdir -p "$(cygpath -u "$RUNNER_TEMP")/vcpkg-cache"
+          "$(cygpath -u "$VCPKG_INSTALLATION_ROOT")/vcpkg.exe" install libvpx:x64-windows-static-md-release \
+              libvorbis:x64-windows-static-md-release zlib:x64-windows-static-md-release --disable-metrics
+      - uses: actions/setup-dotnet@v5  # the shader tool; NativeAOT links with the Visual Studio C++ tools above
+        with:
+          dotnet-version: ${{ env.DOTNET }}
+      - uses: actions/cache@v6  # zig as tools/fetch_zig.py fetches (checked against its SHA-256) and trims it
+        with:
+          path: private/release/zig-*
+          key: zig-${{ runner.os }}-${{ hashFiles('tools/fetch_zig.py') }}
+      # ccache on the PATH, so the action below uses it: its own install unpacks with unzip, which Git for Windows no
+      # longer ships (hendrikmuhs/ccache-action#487)
+      - name: ccache
+        run: |
+          T=$(cygpath -u "$RUNNER_TEMP")
+          curl -fsSL -o "$T/ccache.zip" "https://github.com/ccache/ccache/releases/download/v$CCACHE/ccache-$CCACHE-windows-x86_64.zip"
+          7z x -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/ccache.zip"
+          echo "$RUNNER_TEMP\\ccache-$CCACHE-windows-x86_64" >> "$GITHUB_PATH"
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
+          max-size: 1G
+          evict-old-files: job  # keeps what this build used
+      - name: Package
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          # The player's precompiled header (Windows only): clang refuses one ccache hands back with another time of
+          # cmake_pch.cxx in it, and ccache caches the files that use one only with this sloppiness.
+          CXXFLAGS: -Xclang -fno-pch-timestamp
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+        run: |
+          export PATH="/c/Program Files/LLVM/bin:$PATH"
+          T=$(cygpath -m "$RUNNER_TEMP")
+          export NX_LTO_CACHE=$(cygpath -m "$GITHUB_WORKSPACE")/.ccache/thinlto  # saved with ccache's
+          tools/release/package_release_win.sh "$VERSION" "$T/SDL3-$SDL3" \
+              "$(cygpath -m "$VCPKG_INSTALLATION_ROOT")/installed/x64-windows-static-md-release" \
+              "$T/Vulkan-Headers-$VK_HEADERS/include"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: private/release/ProjectHorizons-${{ env.VERSION }}-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+
+  # The iPhone/iPad player (tools/ios/README.md): an IPA with no game in it. The Windows package's acnh_prepare makes
+  # the game library for it (--platforms ios-arm64), tools/ios/add_game.py puts it in.
+  ios:
+    name: iOS arm64
+    needs: version
+    if: contains(needs.version.outputs.platforms, 'ios')
+    runs-on: macos-15-intel  # Apple Silicon runners (macos-15, macos-26) are often out of capacity; the newest Xcode (26: iOS 26 SDK, Metal 4) is picked below
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NX_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Xcode
+        run: |
+          x=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$x" ] || { echo "no Xcode 26 on this runner"; ls -d /Applications/Xcode*; exit 1; }
+          sudo xcode-select -s "$x"; xcodebuild -version
+      - name: Tools
+        run: brew install ninja
+      - uses: actions/cache@v6
+        with:
+          path: private/ios/sdl
+          key: sdl3-ios-${{ hashFiles('tools/ios/package_ipa.sh') }}-${{ env.SDL3 }}
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
+          install: binary  # Homebrew has no ccache for Intel Macs: it would compile it
+          max-size: 1G
+          evict-old-files: job  # keeps what this build used
+      - name: Package
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CMAKE_OBJC_COMPILER_LAUNCHER: ccache
+          CMAKE_OBJCXX_COMPILER_LAUNCHER: ccache
+        run: tools/ios/package_ipa.sh "$VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: private/release/ProjectHorizons-${{ env.VERSION }}-iOS.ipa
+          archive: false
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    needs: version
+    if: contains(needs.version.outputs.platforms, 'macos')
+    runs-on: macos-15-intel  # as iOS above; builds for arm64. Homebrew's libraries need macOS 15 (checked by the package script)
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NX_RELEASE_VERSION: ${{ needs.version.outputs.version }}  # the version the programs show (#76)
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tools
+        run: |
+          brew install ninja
+          # Homebrew's arm64 libraries, unpacked where an Apple Silicon Mac has them: brew here knows only Intel's
+          libs="sdl3 molten-vk vulkan-loader vulkan-headers libvpx libvorbis libogg"
+          sudo install -d -o "$USER" /opt/homebrew /opt/homebrew/{Cellar,opt,include,lib}
+          cd /opt/homebrew
+          for f in $libs; do
+            read -r url sha < <(curl -fsSL "https://formulae.brew.sh/api/formula/$f.json" |
+                                jq -r '.bottle.stable.files | .arm64_sequoia // .all | "\(.url) \(.sha256)"')
+            curl -fsSL -H "Authorization: Bearer QQ==" -o bottle.tar.gz "$url"  # the registry's token for everyone
+            echo "$sha  bottle.tar.gz" | shasum -a 256 -c
+            tar -xzf bottle.tar.gz -C Cellar
+            ln -s "../Cellar/$f/$(ls "Cellar/$f")" "opt/$f"
+          done
+          chmod -R u+w Cellar
+          place='s|@@HOMEBREW_CELLAR@@|/opt/homebrew/Cellar|g; s|@@HOMEBREW_PREFIX@@|/opt/homebrew|g'
+          grep -rlI '@@HOMEBREW_' Cellar | while read -r f; do sed -i '' "$place" "$f"; done
+          find Cellar -name '*.dylib' -type f | while read -r f; do
+            install_name_tool -id "$(otool -D "$f" | tail -1 | sed "$place")" "$f"
+            for dep in $(otool -L "$f" | awk '/@@HOMEBREW_/ {print $1}'); do
+              install_name_tool -change "$dep" "$(sed "$place" <<<"$dep")" "$f"
+            done
+          done
+          for f in $libs; do for d in include lib; do [ ! -d "opt/$f/$d" ] || cp -R "opt/$f/$d/." "$d/"; done; done
+      - uses: actions/setup-dotnet@v5  # the shader tool (NativeAOT, with Xcode's command line tools)
+        with:
+          dotnet-version: ${{ env.DOTNET }}
+      - uses: actions/cache@v6  # zig as tools/fetch_zig.py fetches (checked against its SHA-256) and trims it
+        with:
+          path: private/release/zig-*
+          key: zig-${{ runner.os }}-${{ hashFiles('tools/fetch_zig.py') }}
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
+          install: binary  # Homebrew has no ccache for Intel Macs: it would compile it
+          max-size: 1G
+          evict-old-files: job  # keeps what this build used
+      - name: Package
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          BREW: /opt/homebrew
+          PKG_CONFIG_LIBDIR: /opt/homebrew/lib/pkgconfig
+        run: tools/release/package_release_mac.sh "$VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: private/release/ProjectHorizons-${{ env.VERSION }}-macOS-arm64.zip
+          archive: false
+          if-no-files-found: error
+
+  linux:
+    name: Linux x64
+    needs: version
+    if: contains(needs.version.outputs.platforms, 'linux')
+    runs-on: ubuntu-22.04  # glibc 2.35: what the package runs on, and newer
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NX_RELEASE_VERSION: ${{ needs.version.outputs.version }}  # the version the programs show (#76)
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tools
+        run: |
+          sudo apt-get update
+          # clang 18 (apt.llvm.org); SDL3's build dependencies (SDL's docs/README-linux.md): it loads these libraries
+          # at run time when present; the game's: Vulkan, libvpx, libvorbis; NativeAOT's (the shader tool): clang and
+          # zlib1g-dev.
+          curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 18
+          sudo apt-get install -y --no-install-recommends ninja-build patchelf pkg-config clang zlib1g-dev \
+               libvulkan-dev libvpx-dev libvorbis-dev \
+               libasound2-dev libpulse-dev libpipewire-0.3-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+               libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev \
+               libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev libwayland-dev \
+               wayland-protocols libdecor-0-dev
+      - uses: actions/setup-dotnet@v5  # the shader tool
+        with:
+          dotnet-version: ${{ env.DOTNET }}
+      - name: Vulkan headers
+        run: |
+          # Ubuntu 22.04's Vulkan headers (1.3.204) are older than the runtime's
+          curl -fsSL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$VK_HEADERS.tar.gz" |
+            tar -xz -C "$RUNNER_TEMP"
+      - uses: actions/cache@v6
+        id: sdl3
+        with:
+          path: ${{ runner.temp }}/sdl3
+          key: sdl3-${{ env.SDL3 }}-ubuntu-22.04
+      - name: SDL3
+        if: steps.sdl3.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-$SDL3/SDL3-$SDL3.tar.gz" |
+            tar -xz -C "$RUNNER_TEMP"
+          cmake -S "$RUNNER_TEMP/SDL3-$SDL3" -B "$RUNNER_TEMP/sdl3-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl3"
+          cmake --build "$RUNNER_TEMP/sdl3-build"
+          cmake --install "$RUNNER_TEMP/sdl3-build"
+      - uses: actions/cache@v6  # zig as tools/fetch_zig.py fetches (checked against its SHA-256) and trims it
+        with:
+          path: private/release/zig-*
+          key: zig-${{ runner.os }}-${{ hashFiles('tools/fetch_zig.py') }}
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
+          max-size: 1G
+          evict-old-files: job  # keeps what this build used
+      - name: Package
+        env:
+          CC: clang-18
+          CXX: clang++-18
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          NX_LTO_CACHE: ${{ github.workspace }}/.ccache/thinlto  # saved with ccache's
+        run: tools/release/package_release_linux.sh "$VERSION" "$RUNNER_TEMP/sdl3" "$RUNNER_TEMP/Vulkan-Headers-$VK_HEADERS/include"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: private/release/ProjectHorizons-${{ env.VERSION }}-linux-x64.tar.gz
+          archive: false
+          if-no-files-found: error
+
+  android:
+    name: Android arm64
+    needs: version
+    if: contains(needs.version.outputs.platforms, 'android')
+    runs-on: ubuntu-24.04  # the shader tool the APK carries is built on Linux (tools/android/build_android.sh)
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NX_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the APK's version (git describe --tags)
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build bison flex glslang-tools  # the last three: Turnip (Mesa)
+          # as docs/ANDROID.md "What you need"
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "build-tools;35.0.0" \
+              "platforms;android-35" > /dev/null
+      - uses: actions/setup-dotnet@v5  # the shader tool (NativeAOT for linux-bionic-arm64)
+        with:
+          dotnet-version: ${{ env.DOTNET }}
+      - name: Vulkan headers, Dear ImGui
+        run: |
+          mkdir -p private/third_party/imgui
+          curl -fsSL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$VK_HEADERS.tar.gz" |
+            tar -xz -C private/third_party
+          # the settings screen, as tools/setup_acnh.py fetches it (the other packages: tools/release/package_release_*.sh)
+          curl -fsSL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.9.tar.gz |
+            tar -xz --strip-components=1 -C private/third_party/imgui
+      - uses: actions/cache@v6
+        id: turnip
+        with:
+          path: private/third_party/mesa/build-android/src/freedreno/vulkan/libvulkan_freedreno.so
+          key: turnip-${{ hashFiles('tools/android/build_turnip.sh', 'tools/android/patches/**') }}
+      - name: Turnip
+        if: steps.turnip.outputs.cache-hit != 'true'
+        run: tools/android/build_turnip.sh
+      - uses: actions/cache@v6
+        with:
+          path: private/third_party/libvpx-android
+          key: libvpx-android-${{ hashFiles('tools/android/build_libvpx_android.sh') }}
+      - name: libvpx
+        run: tools/android/build_libvpx_android.sh  # nothing to do when the cache has it
+      - uses: actions/cache@v6  # zig as tools/fetch_zig.py fetches (checked against its SHA-256) and trims it
+        with:
+          path: private/android-tools/zig
+          key: zig-android-${{ hashFiles('tools/fetch_zig.py') }}
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
+          max-size: 1G
+          evict-old-files: job  # keeps what this build used
+      - name: Package
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          NX_LTO_CACHE: ${{ github.workspace }}/.ccache/thinlto  # saved with ccache's
+          CCACHE_COMPILERCHECK: content  # the NDK is installed anew each run: its clang never has the same time
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}  # a fork's pull request has none (docs/ANDROID.md)
+          NX_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [ -n "$ANDROID_KEY_BASE64" ]; then
+            export NX_ANDROID_KEY=$RUNNER_TEMP/android.keystore
+            base64 -d <<<"$ANDROID_KEY_BASE64" > "$NX_ANDROID_KEY"
+          else
+            echo "::warning::No ANDROID_KEY_BASE64 secret: this APK has a key of its own and can't update an installed app."
+          fi
+          JAVA_HOME=$JAVA_HOME_17_X64 tools/android/build_android.sh --no-game
+          mkdir -p private/release
+          cp private/acnh/apk-app/acnh.apk "private/release/ProjectHorizons-$VERSION-android.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: private/release/ProjectHorizons-${{ env.VERSION }}-android.apk
+          archive: false
+          if-no-files-found: error
